@@ -14,6 +14,7 @@ from packages.nexus_core.database.models import (
     WorkflowRun,
     WorkflowVersion,
 )
+from packages.nexus_core.workflows import WorkflowDefinition, validate_workflow
 
 
 @pytest.mark.asyncio
@@ -170,3 +171,49 @@ async def test_task_cannot_depend_on_itself(db_session: AsyncSession) -> None:
     db_session.add(dependency)
     with pytest.raises(IntegrityError):
         await db_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_workflow_definition_jsonb_round_trip(db_session: AsyncSession) -> None:
+    """Verify validated workflow definitions survive JSONB persistence."""
+    payload = {
+        "schema_version": 1,
+        "tasks": [
+            {
+                "task_key": "fetch_document",
+                "task_type": "http_request",
+                "depends_on": [],
+                "input_data": {"url": "https://example.com/document"},
+            },
+            {
+                "task_key": "summarize",
+                "task_type": "llm_inference",
+                "depends_on": ["fetch_document"],
+                "input_data": {"model": "local-model"},
+            },
+        ],
+    }
+
+    definition, execution_order = validate_workflow(payload)
+    assert execution_order == ["fetch_document", "summarize"]
+
+    workflow = Workflow(name=f"integration-{uuid.uuid4()}")
+    db_session.add(workflow)
+    await db_session.flush()
+
+    version = WorkflowVersion(
+        workflow_id=workflow.id,
+        version_number=1,
+        definition=definition.model_dump(mode="json"),
+    )
+    db_session.add(version)
+    await db_session.flush()
+
+    persisted_definition = await db_session.scalar(
+        select(WorkflowVersion.definition).where(WorkflowVersion.id == version.id)
+    )
+    assert persisted_definition is not None
+
+    restored_definition = WorkflowDefinition.model_validate(persisted_definition)
+    assert restored_definition == definition
+    assert restored_definition.model_dump(mode="json") == payload
