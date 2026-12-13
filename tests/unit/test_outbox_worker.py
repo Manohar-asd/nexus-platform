@@ -13,18 +13,46 @@ from packages.nexus_core.messaging.worker import (
 
 
 @pytest.mark.parametrize(
-    ("publisher_id", "batch_size", "polling_interval", "error_message"),
+    (
+        "publisher_id",
+        "batch_size",
+        "polling_interval",
+        "stream_maxlen",
+        "error_message",
+    ),
     [
-        (" ", 10, 1.0, "Publisher ID cannot be empty."),
-        ("p" * 101, 10, 1.0, "Publisher ID cannot exceed 100 characters."),
-        ("publisher-1", 0, 1.0, "Batch size must be at least 1."),
-        ("publisher-1", 10, 0.0, "Polling interval must be positive."),
+        (" ", 10, 1.0, 100_000, "Publisher ID cannot be empty."),
+        (
+            "p" * 101,
+            10,
+            1.0,
+            100_000,
+            "Publisher ID cannot exceed 100 characters.",
+        ),
+        ("publisher-1", 0, 1.0, 100_000, "Batch size must be at least 1."),
+        ("publisher-1", 10, 0.0, 100_000, "Polling interval must be positive."),
+        (
+            "publisher-1",
+            10,
+            float("nan"),
+            100_000,
+            "Polling interval must be positive",
+        ),
+        (
+            "publisher-1",
+            10,
+            float("inf"),
+            100_000,
+            "Polling interval must be positive",
+        ),
+        ("publisher-1", 10, 1.0, 0, "Stream maximum length must be at least 1."),
     ],
 )
 def test_publisher_worker_config_rejects_invalid_values(
     publisher_id: str,
     batch_size: int,
     polling_interval: float,
+    stream_maxlen: int,
     error_message: str,
 ) -> None:
     with pytest.raises(ValueError, match=error_message):
@@ -32,6 +60,7 @@ def test_publisher_worker_config_rejects_invalid_values(
             publisher_id=publisher_id,
             batch_size=batch_size,
             polling_interval=polling_interval,
+            stream_maxlen=stream_maxlen,
         )
 
 
@@ -70,10 +99,12 @@ async def test_worker_immediately_polls_after_a_full_batch(
 ) -> None:
     stop_event = asyncio.Event()
     calls = 0
+    batch_options: list[dict[str, object]] = []
 
     async def publish_batches(*args: object, **kwargs: object) -> PublishBatchResult:
         nonlocal calls
         calls += 1
+        batch_options.append(kwargs)
         if calls == 2:
             stop_event.set()
             return PublishBatchResult()
@@ -82,13 +113,14 @@ async def test_worker_immediately_polls_after_a_full_batch(
     worker = OutboxPublisherWorker(
         AsyncMock(),
         AsyncMock(),
-        PublisherWorkerConfig("publisher-1"),
+        PublisherWorkerConfig("publisher-1", stream_maxlen=1_234),
     )
     monkeypatch.setattr(worker_module, "publish_batch", publish_batches)
 
     await asyncio.wait_for(worker.run(stop_event), timeout=1.0)
 
     assert calls == 2
+    assert all(options["stream_maxlen"] == 1_234 for options in batch_options)
 
 
 @pytest.mark.asyncio

@@ -1,11 +1,15 @@
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from packages.nexus_core.messaging.outbox_publisher import publish_batch
+from packages.nexus_core.messaging.outbox_publisher import (
+    DEFAULT_STREAM_MAXLEN,
+    publish_batch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +21,7 @@ class PublisherWorkerConfig:
     publisher_id: str
     batch_size: int = 10
     polling_interval: float = 1.0
+    stream_maxlen: int = DEFAULT_STREAM_MAXLEN
 
     def __post_init__(self) -> None:
         if not self.publisher_id.strip():
@@ -25,8 +30,10 @@ class PublisherWorkerConfig:
             raise ValueError("Publisher ID cannot exceed 100 characters.")
         if self.batch_size < 1:
             raise ValueError("Batch size must be at least 1.")
-        if self.polling_interval <= 0:
-            raise ValueError("Polling interval must be positive.")
+        if not math.isfinite(self.polling_interval) or self.polling_interval <= 0:
+            raise ValueError("Polling interval must be positive and finite.")
+        if self.stream_maxlen < 1:
+            raise ValueError("Stream maximum length must be at least 1.")
 
 
 class OutboxPublisherWorker:
@@ -55,6 +62,7 @@ class OutboxPublisherWorker:
                     self._redis,
                     publisher_id=self._config.publisher_id,
                     batch_size=self._config.batch_size,
+                    stream_maxlen=self._config.stream_maxlen,
                 )
                 logger.info(
                     "Outbox publishing batch completed",

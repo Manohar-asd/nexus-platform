@@ -5,9 +5,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from redis.asyncio import from_url
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.nexus_core.config import get_settings
 from packages.nexus_core.database.engine import AsyncSessionFactory, engine
 from packages.nexus_core.database.models import OutboxEvent
 from packages.nexus_core.messaging import outbox_publisher
@@ -332,6 +334,40 @@ async def test_publish_outbox_event_to_redis() -> None:
 
 
 @pytest.mark.asyncio
+async def test_publish_outbox_event_applies_approximate_stream_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = from_url(
+        get_settings().redis_url,
+        encoding="utf-8",
+        decode_responses=False,
+    )
+    stream_name = f"nexus:test:retention:{uuid.uuid4()}"
+    monkeypatch.setattr(
+        outbox_publisher,
+        "get_stream_name",
+        lambda event_type: stream_name,
+    )
+    try:
+        for index in range(250):
+            event = OutboxEvent(
+                aggregate_type="task",
+                aggregate_id=uuid.uuid4(),
+                event_type="task.queued",
+                payload={"index": index},
+                created_at=datetime.now(UTC),
+            )
+            entry_id = await publish_outbox_event(redis, event, maxlen=1)
+            if index == 0:
+                assert isinstance(entry_id, str)
+
+        assert 0 < await redis.xlen(stream_name) < 250
+    finally:
+        await redis.delete(stream_name)
+        await redis.aclose()
+
+
+@pytest.mark.asyncio
 async def test_mark_outbox_published_acknowledges_owned_event(
     db_session: AsyncSession,
 ) -> None:
@@ -623,9 +659,13 @@ async def test_publish_batch_publishes_all_claimed_events(
             redis_client,
             publisher_id="batch-publisher-1",
             batch_size=10,
+            stream_maxlen=1_234,
         )
         assert result.claimed == 3
         assert result.published == 3
+        assert all(
+            call.kwargs["maxlen"] == 1_234 for call in mock_publish.await_args_list
+        )
     finally:
         try:
             async with engine.begin() as connection:

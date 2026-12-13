@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from redis.asyncio import Redis
+from redis.typing import FieldT
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.nexus_core.database.models import OutboxEvent
+
+DEFAULT_STREAM_MAXLEN = 100_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,10 +105,15 @@ def get_stream_name(event_type: str) -> str:
 async def publish_outbox_event(
     redis: Redis,
     event: OutboxEvent,
+    *,
+    maxlen: int = DEFAULT_STREAM_MAXLEN,
 ) -> str:
     """Publish an outbox event to its designated Redis Stream."""
+    if maxlen < 1:
+        raise ValueError("Stream maximum length must be at least 1.")
+
     stream_name = get_stream_name(event.event_type)
-    message = {
+    message: dict[FieldT, FieldT] = {
         "event_id": str(event.id),
         "aggregate_type": event.aggregate_type,
         "aggregate_id": str(event.aggregate_id),
@@ -113,7 +121,13 @@ async def publish_outbox_event(
         "payload": json.dumps(event.payload),
         "created_at": event.created_at.isoformat(),
     }
-    return await redis.xadd(stream_name, message)
+    entry_id = await redis.xadd(
+        stream_name,
+        message,
+        maxlen=maxlen,
+        approximate=True,
+    )
+    return entry_id.decode() if isinstance(entry_id, bytes) else entry_id
 
 
 async def mark_outbox_published(
@@ -201,8 +215,12 @@ async def publish_batch(
     *,
     publisher_id: str,
     batch_size: int = 10,
+    stream_maxlen: int = DEFAULT_STREAM_MAXLEN,
 ) -> PublishBatchResult:
     """Claim and publish one batch of outbox events."""
+    if stream_maxlen < 1:
+        raise ValueError("Stream maximum length must be at least 1.")
+
     async with session_factory() as session, session.begin():
         events = await claim_outbox_events(
             session,
@@ -221,7 +239,7 @@ async def publish_batch(
             continue
 
         try:
-            await publish_outbox_event(redis, event)
+            await publish_outbox_event(redis, event, maxlen=stream_maxlen)
         except Exception as exc:  # noqa: BLE001
             async with session_factory() as session, session.begin():
                 recorded = await mark_outbox_failed(
