@@ -65,6 +65,25 @@ class OutboxEvent(Base):
         nullable=True,
     )
 
+    claimed_by: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        nullable=True,
+    )
+
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     publish_attempts: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
