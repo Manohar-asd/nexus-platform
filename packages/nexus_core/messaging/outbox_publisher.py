@@ -1,12 +1,23 @@
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 
 from redis.asyncio import Redis
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.nexus_core.database.models import OutboxEvent
+
+
+@dataclass(frozen=True, slots=True)
+class PublishBatchResult:
+    """Summary of one outbox publishing batch."""
+
+    claimed: int = 0
+    published: int = 0
+    failed: int = 0
+    lease_lost: int = 0
 
 
 async def claim_outbox_events(
@@ -182,3 +193,64 @@ async def mark_outbox_failed(
 
     await session.flush()
     return True
+
+
+async def publish_batch(
+    session_factory: async_sessionmaker[AsyncSession],
+    redis: Redis,
+    *,
+    publisher_id: str,
+    batch_size: int = 10,
+) -> PublishBatchResult:
+    """Claim and publish one batch of outbox events."""
+    async with session_factory() as session, session.begin():
+        events = await claim_outbox_events(
+            session,
+            publisher_id=publisher_id,
+            batch_size=batch_size,
+        )
+
+    published = 0
+    failed = 0
+    lease_lost = 0
+
+    for event in events:
+        lease_token = event.lease_token
+        if lease_token is None:
+            lease_lost += 1
+            continue
+
+        try:
+            await publish_outbox_event(redis, event)
+        except Exception as exc:  # noqa: BLE001
+            async with session_factory() as session, session.begin():
+                recorded = await mark_outbox_failed(
+                    session,
+                    event_id=event.id,
+                    lease_token=lease_token,
+                    error=str(exc) or exc.__class__.__name__,
+                )
+
+            if recorded:
+                failed += 1
+            else:
+                lease_lost += 1
+        else:
+            async with session_factory() as session, session.begin():
+                acknowledged = await mark_outbox_published(
+                    session,
+                    event_id=event.id,
+                    lease_token=lease_token,
+                )
+
+            if acknowledged:
+                published += 1
+            else:
+                lease_lost += 1
+
+    return PublishBatchResult(
+        claimed=len(events),
+        published=published,
+        failed=failed,
+        lease_lost=lease_lost,
+    )

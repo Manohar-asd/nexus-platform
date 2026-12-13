@@ -2,18 +2,21 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from packages.nexus_core.database.engine import engine
+from packages.nexus_core.database.engine import AsyncSessionFactory, engine
 from packages.nexus_core.database.models import OutboxEvent
+from packages.nexus_core.messaging import outbox_publisher
 from packages.nexus_core.messaging.outbox_publisher import (
     claim_outbox_events,
     get_stream_name,
     mark_outbox_failed,
     mark_outbox_published,
+    publish_batch,
     publish_outbox_event,
 )
 from packages.nexus_core.redis_client import redis_client
@@ -587,3 +590,185 @@ async def test_mark_outbox_failed_rejects_stale_lease(
     assert event.lease_token == current_token
     assert event.next_attempt_at is None
     assert event.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_publish_batch_publishes_all_claimed_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        OutboxEvent(
+            id=uuid.uuid4(),
+            aggregate_type="task",
+            aggregate_id=uuid.uuid4(),
+            event_type="task.queued",
+            payload={"index": index},
+        )
+        for index in range(3)
+    ]
+    event_ids = [event.id for event in events]
+    try:
+        async with AsyncSessionFactory() as session:
+            session.add_all(events)
+            await session.commit()
+
+        mock_publish = AsyncMock(return_value="1234567890-0")
+        monkeypatch.setattr(
+            outbox_publisher,
+            "publish_outbox_event",
+            mock_publish,
+        )
+        result = await publish_batch(
+            AsyncSessionFactory,
+            redis_client,
+            publisher_id="batch-publisher-1",
+            batch_size=10,
+        )
+        assert result.claimed == 3
+        assert result.published == 3
+    finally:
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    delete(OutboxEvent).where(OutboxEvent.id.in_(event_ids))
+                )
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_publish_batch_counts_lost_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = OutboxEvent(
+        id=uuid.uuid4(),
+        aggregate_type="task",
+        aggregate_id=uuid.uuid4(),
+        event_type="task.queued",
+        payload={"test": "lease-loss"},
+    )
+    event_id = event.id
+    try:
+        async with AsyncSessionFactory() as session:
+            session.add(event)
+            await session.commit()
+
+        async def simulate_lost_lease(
+            session: AsyncSession,
+            *,
+            event_id: uuid.UUID,
+            lease_token: uuid.UUID,
+        ) -> bool:
+            return False
+
+        monkeypatch.setattr(
+            outbox_publisher,
+            "mark_outbox_published",
+            simulate_lost_lease,
+        )
+        mock_publish = AsyncMock(return_value="1234567890-0")
+        monkeypatch.setattr(
+            outbox_publisher,
+            "publish_outbox_event",
+            mock_publish,
+        )
+
+        result = await publish_batch(
+            AsyncSessionFactory,
+            redis_client,
+            publisher_id="lease-loss-publisher",
+            batch_size=10,
+        )
+
+        assert result.claimed == 1
+        assert result.published == 0
+        assert result.failed == 0
+        assert result.lease_lost == 1
+        mock_publish.assert_awaited_once()
+    finally:
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    delete(OutboxEvent).where(OutboxEvent.id == event_id)
+                )
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_publish_batch_handles_empty_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_publish = AsyncMock()
+    monkeypatch.setattr(
+        outbox_publisher,
+        "publish_outbox_event",
+        mock_publish,
+    )
+    try:
+        result = await publish_batch(
+            AsyncSessionFactory,
+            redis_client,
+            publisher_id="empty-batch-publisher",
+            batch_size=10,
+        )
+        assert result.claimed == 0
+        assert result.published == 0
+        assert result.failed == 0
+        assert result.lease_lost == 0
+        mock_publish.assert_not_awaited()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_publish_batch_isolates_publication_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        OutboxEvent(
+            id=uuid.uuid4(),
+            aggregate_type="task",
+            aggregate_id=uuid.uuid4(),
+            event_type="task.queued",
+            payload={"index": index},
+        )
+        for index in range(3)
+    ]
+    event_ids = [event.id for event in events]
+    try:
+        async with AsyncSessionFactory() as session:
+            session.add_all(events)
+            await session.commit()
+
+        mock_publish = AsyncMock(
+            side_effect=[
+                "1234567890-0",
+                RuntimeError("Simulated Redis failure"),
+                "1234567891-0",
+            ]
+        )
+        monkeypatch.setattr(
+            outbox_publisher,
+            "publish_outbox_event",
+            mock_publish,
+        )
+        result = await publish_batch(
+            AsyncSessionFactory,
+            redis_client,
+            publisher_id="batch-publisher-1",
+            batch_size=10,
+        )
+
+        assert result.claimed == 3
+        assert result.published == 2
+        assert result.failed == 1
+        assert result.lease_lost == 0
+    finally:
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    delete(OutboxEvent).where(OutboxEvent.id.in_(event_ids))
+                )
+        finally:
+            await engine.dispose()
