@@ -112,7 +112,7 @@ When a task enters FAILED **[Amended]** or CANCELLED:
 
 Use transactional state transitions and appropriate row locking.
 
-**[Amended] Mandatory lock order.** Every transaction that changes task state locks in this order:
+**[Amended] Mandatory lock order.** Every transaction that needs to lock both a WorkflowRun and task rows must lock in this order:
 
 1. Read the task's `run_id` without locking.
 2. Lock the WorkflowRun row.
@@ -120,7 +120,9 @@ Use transactional state transitions and appropriate row locking.
 4. Re-verify state and ownership.
 5. Apply transitions and commit.
 
-The WorkflowRun-before-Task order is never overridden by any other ordering rule. Never lock a task before its WorkflowRun.
+For transactions that require both locks, the WorkflowRun-before-Task order is mandatory. Never lock a task before its WorkflowRun in such a transaction.
+
+**[Amended] Scheduler exemption:** The existing `claim_ready_tasks()` operation is exempt from this lock order. It locks Task rows using `FOR UPDATE SKIP LOCKED`, updates scheduling state without modifying `workflow_run_id`, and inserts foreign-key-free OutboxEvent rows. It must not subsequently acquire a WorkflowRun lock in the same transaction. Any operation requiring both locks must follow the mandatory WorkflowRun-before-Task order.
 
 Concurrent parent completion or failure must not produce inconsistent dependency states. Locking the run first serializes completions within a run, which prevents two parents each concluding the other is still unfinished.
 
