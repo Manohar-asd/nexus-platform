@@ -79,7 +79,7 @@ class Task(Base):
         nullable=False,
     )
 
-    output_data: Mapped[dict[str, Any] | None] = mapped_column(
+    output_data: Mapped[Any | None] = mapped_column(
         JSONB,
         nullable=True,
     )

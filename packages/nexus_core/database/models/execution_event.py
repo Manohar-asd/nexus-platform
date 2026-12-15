@@ -19,9 +19,9 @@ class ExecutionEvent(Base):
         default=uuid.uuid4,
     )
 
-    workflow_run_id: Mapped[uuid.UUID] = mapped_column(
+    workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
 

@@ -77,3 +77,85 @@ task-attempt creation; those remain Day 11A work.
   module passes when imported-module diagnostics are suppressed. The publisher
   check still reports the pre-existing SQLAlchemy `Result.rowcount` typing
   diagnostic in `mark_outbox_published`.
+
+## Day 11A Phase 1 — PostgreSQL worker lifecycle and execution services
+
+Implemented from base commit
+`062690269267805ffa7f8b4cabe6fff771c42f55`. The database services provide:
+
+- New worker registration with a fresh ID, active status, database-clock
+  heartbeat, and a `worker.registered` event committed atomically. Heartbeats
+  update only active workers; lifecycle transitions are row-locked.
+- Exact task claims with typed accepted/rejected results. Claims require an
+  active worker, a queued task, and a non-terminal workflow run. The worker
+  status is read before locking; PostgreSQL locks the workflow run before the
+  task. Attempt creation, attempt-count increment, ownership, database lease
+  expiry, workflow start, and the `task.claimed` event commit together.
+  Availability is enforced by `claim_ready_tasks` during the scheduler's
+  READY-to-QUEUED transition; it selects only tasks whose `available_at` has
+  arrived. Claims gate only on QUEUED status.
+- Database-clock lease renewal, completion, and failure guarded by task,
+  attempt, token, worker, and unexpired-lease ownership. Completion persists
+  strict JSON results to the task and attempt. Failure uses each task's
+  configured attempt limit, schedules retryable failures in `retry_wait`, and
+  writes bounded error text. Lifecycle and attempt events share the state
+  transaction.
+- Exception classification that retries unexpected/transient errors, marks
+  malformed messages, confirmed unknown task IDs, and invalid results as
+  non-retryable, and propagates cancellation.
+- A migration that adds nullable attempt result data and permits worker
+  registration events without a workflow run. No Day 11A task handler,
+  execution loop, Redis worker loop, consumer change, or Day 11B reaper was
+  added.
+
+The original `docs/engineering/reliability-design.md` was recovered and
+restored. Its existing content was preserved, with the Day 11A contract
+clarifications recorded in the relevant sections.
+
+### Day 11A verification
+
+- `uv run pytest -v` — 134 passed.
+- `uv run pytest --cov=packages/nexus_core --cov-report=term-missing -q` — 134
+  passed; 94% total core coverage. The new execution and worker service
+  modules have 92% coverage each.
+- `uv run ruff check .` — passed.
+- `uv run ruff format --check .` — passed.
+- `uv run alembic check` — no new upgrade operations detected.
+- `git diff --check` — passed.
+- `uv run mypy packages/nexus_core` reports only the pre-existing
+  `messaging/outbox_publisher.py` `Result.rowcount` typing diagnostic recorded
+  before Day 11A; no new mypy diagnostics remain.
+
+### Day 11A limitations
+
+A worker that transitions from ACTIVE to DRAINING after the claim's initial
+plain status read may still claim one task before the claim commits. This race
+is accepted: the worker finishes the task or allows its lease to expire.
+
+### Phase 1 contract-correction verification
+
+- `uv run pytest -q tests/integration/test_worker_execution.py` — 19 passed.
+- `uv run pytest -q` — 136 passed.
+- `uv run ruff check .` and `uv run ruff format --check .` — passed.
+- `uv run alembic check` — no new upgrade operations detected.
+- `git diff --check` — passed.
+- `uv run mypy packages/nexus_core` reports only the pre-existing
+  `messaging/outbox_publisher.py` `Result.rowcount` diagnostic; no new
+  diagnostics were reported.
+
+### Final Phase 1 verification
+
+- `uv run pytest -q` — 150 passed.
+- Focused worker execution and migration integration tests — 33 passed.
+- `uv run ruff check .` — passed.
+- `uv run ruff format --check .` — passed.
+- `uv run alembic check` — no new upgrade operations detected.
+- `git diff --check` — passed.
+- Supplemental mypy checking reports only the pre-existing
+  `packages/nexus_core/messaging/outbox_publisher.py` `Result.rowcount`
+  typing diagnostic; no new diagnostics were reported.
+- Development database table counts were unchanged and remained zero
+  across the full test suite. The Alembic revision remained
+  `ab21db0a9e64`.
+- The isolated migration test database was dropped and its removal
+  verified.
