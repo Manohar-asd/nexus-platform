@@ -110,6 +110,10 @@ When a task enters FAILED **[Amended]** or CANCELLED:
 
 **[Amended]** Propagation is transitive and idempotent. In a diamond DAG the same descendant can be reached by two paths. It is cancelled once, and it produces one event.
 
+**[Amended]** For each cancelled descendant, `upstream_task_id` is its immediate parent that is FAILED or CANCELLED. If several parents qualify, use the one with the lowest task ID. This makes the cancellation chain auditable (A failed, B cancelled with upstream A, C cancelled with upstream B).
+
+**[Amended]** Operations that change several task rows (dependency release, descendant cancellation) first lock the WorkflowRun, then lock all affected task rows in ONE statement ordered by ascending ID, then re-verify state. They never lock rows one by one in traversal order.
+
 Use transactional state transitions and appropriate row locking.
 
 **[Amended] Mandatory lock order.** Every transaction that needs to lock both a WorkflowRun and task rows must lock in this order:
@@ -123,6 +127,8 @@ Use transactional state transitions and appropriate row locking.
 For transactions that require both locks, the WorkflowRun-before-Task order is mandatory. Never lock a task before its WorkflowRun in such a transaction.
 
 **[Amended] Scheduler exemption:** The existing `claim_ready_tasks()` operation is exempt from this lock order. It locks Task rows using `FOR UPDATE SKIP LOCKED`, updates scheduling state without modifying `workflow_run_id`, and inserts foreign-key-free OutboxEvent rows. It must not subsequently acquire a WorkflowRun lock in the same transaction. Any operation requiring both locks must follow the mandatory WorkflowRun-before-Task order.
+
+**[Amended]** The exemption holds only because `claim_ready_tasks()` never waits for a lock and takes no lock on a WorkflowRun row. It uses `SKIP LOCKED`, so rows locked by others are skipped. It stamps `queued_at` with `clock_timestamp()` when it moves a task from READY to QUEUED. It inserts no `execution_events`, because the `workflow_run_id` foreign key of an execution event takes a key-share lock on the WorkflowRun row, which would make the scheduler wait. Any change that makes it wait for a lock, insert an execution event, or reference a `workflow_runs` row through a foreign key removes the exemption and requires design review. Its priority, creation-time and ID ordering is unchanged.
 
 Concurrent parent completion or failure must not produce inconsistent dependency states. Locking the run first serializes completions within a run, which prevents two parents each concluding the other is still unfinished.
 
@@ -141,14 +147,16 @@ The workflow run becomes terminal only when every task is terminal.
 Final status rules:
 
 - SUCCEEDED: every task succeeded.
-- FAILED: at least one task failed, and every task is terminal.
+- FAILED: every task is terminal, and at least one task is FAILED or was CANCELLED by upstream failure (reason `upstream_failed`).
 - CANCELLED: the workflow was explicitly cancelled and every task is terminal.
 
 The implementation must inspect the existing WorkflowRun status constraints and update them only if the required transitions are not supported.
 
 Run completion must be concurrency-safe. Two tasks completing concurrently must not cause premature workflow completion or conflicting terminal statuses.
 
-**[Added]** Run finalization (Day 11B) happens inside the completion or failure transaction, after the task transition, under the run lock already held.
+**[Amended]** Run finalization (Day 11B) is one shared check. Every transition of a task into a terminal state runs it inside that transition's own transaction, after the task transition, under the run lock already held. The transitions are: success, final failure, upstream cancellation, and failure by lease recovery. The check finalizes the run only when every task is terminal. A terminal run is never modified again.
+
+**[Amended]** A task cancelled by upstream failure counts as failed for finalization. Run-level CANCELLED is reserved for a future explicit run-cancellation feature and is not implemented in Day 11B. Run-level output and error aggregation is deferred. Task-level `result_data` and error information are preserved unchanged.
 
 ## 5. Separate retry mechanisms
 
@@ -182,7 +190,13 @@ Redis must not redeliver a handler failure merely to implement the task retry po
 - Retryable: RetryableTaskError and any unexpected Exception.
 - `asyncio.CancelledError` is never a handler failure. It is re-raised, and the worker loop decides what to do.
 
-**[Added]** In Day 11A, a retryable failure below `max_attempts` sets `available_at` to the database's current time (`clock_timestamp()`). Backoff and promotion are specified and implemented in Day 11B, where the exact backoff formula must be written here before it is coded.
+**[Amended] Retry backoff (Day 11B).** A retryable failure below `max_attempts` sets `available_at = clock_timestamp() + delay`, where
+
+`delay = LEAST(base_delay * 2^(attempt_number - 1), max_delay)`
+
+`attempt_number` is the number of the attempt that just failed. Defaults: `base_delay` 5 s, `max_delay` 300 s (delays 5, 10, 20, 40, 80, 160, 300, 300 ...). The policy is global, set through validated application settings, with no per-task overrides and no jitter, so retry behavior is deterministic and testable. The exponent is capped so large attempt numbers cannot overflow. One shared function computes the delay and is used by both the failure path and lease-expiry recovery. Only `max_attempts` is per task.
+
+(Day 11A set `available_at` to the current time with no delay. Day 11B replaces that.)
 
 ### 5.2 Poison-message handling
 
@@ -312,19 +326,36 @@ Use task ID, attempt ID and lease token together where appropriate.
 - `worker.registered` is emitted exactly once per registration.
 - Worker status changes never modify task ownership and never fail tasks. Lease expiry is the single authority on task ownership.
 
-### 8.2 Execution events [Added]
+### 8.2 Execution events [Amended]
 
-Each event is written once, in the same transaction as its state change,
-and never on rejection or rollback. Phase 1 emits
-`worker.registered`, `task.claimed`, `task.succeeded`,
-`task.retry_scheduled`, and `task.failed`.
+Each event is written once, in the same transaction as its state change, and never on
+rejection or rollback. Every transition writes an `ExecutionEvent`. Only `task.ready` and
+`task.queued` also write an `OutboxEvent` (the existing convention). The other events are
+execution events only until a consumer for `nexus:events` exists. Existing events and
+payloads of earlier milestones are not changed.
 
-Payload fields are event-specific. `worker.registered` contains worker
-registration details and no task or attempt identifiers. Task execution
-events include the applicable task, attempt, and worker identifiers.
-Failure events also carry `error_type` and `retryable`. There is no
-separate `task.started` event. Lease renewals and worker heartbeats
-write no events.
+| Event | Required payload fields | Also an outbox event |
+|---|---|---|
+| `worker.registered` | `worker_id`, `name`, `hostname` (no task or attempt identifiers) | no |
+| `task.claimed` | `task_id`, `attempt_id`, `attempt_number`, `worker_id` | no |
+| `task.succeeded` | `task_id`, `attempt_id`, `attempt_number`, `worker_id` | no |
+| `task.retry_scheduled` | `task_id`, `workflow_run_id`, `attempt_id`, `attempt_number`, `worker_id`, `error_type`, `retryable`, `available_at` | no |
+| `task.failed` | `task_id`, `workflow_run_id`, `attempt_id`, `attempt_number`, `worker_id`, `error_type`, `retryable` | no |
+| `task.ready` | `task_id`, `workflow_run_id` | yes |
+| `task.cancelled` | `task_id`, `workflow_run_id`, `reason` (`upstream_failed`), `upstream_task_id` | no |
+| `task.requeued` | `task_id`, `workflow_run_id`, `reason` | no |
+
+Notes:
+
+- `task.queued` (the scheduler's existing outbox event) is unchanged. A requeued task goes
+  QUEUED to READY, and the scheduler's normal `task.queued` follows, so `task.requeued` has no
+  outbox event of its own.
+- Retry and failure events written by lease recovery take `worker_id` from the abandoned
+  attempt row and carry `reason: lease_expired`. Events caused by worker shutdown carry
+  `reason: worker_shutdown`.
+- `task.failed` is never written for a failure that is being retried.
+- There is no separate `task.started` event. Lease renewals and worker heartbeats write no events.
+- Tests pin the exact key set of every event.
 
 ## 9. Heartbeats and lease renewal
 
@@ -437,6 +468,26 @@ The reaper must:
 
 A stale queued task must remain recoverable even if its original Redis message was lost or trimmed.
 
+### 10.4 Operating parameters and transaction rules [Added]
+
+- `queued_at` is stamped with `clock_timestamp()` when a task moves READY to QUEUED and is
+  cleared on every transition out of QUEUED (to READY by the reaper, to RUNNING by a claim). A
+  database check requires `queued_at` whenever a task is QUEUED. The delivery timeout is
+  measured from `queued_at`.
+- Defaults, all validated and independently configurable: delivery timeout 60 s, scheduler
+  poll interval 5 s, recovery poll interval 5 s, batch size 100. Zero and negative values are
+  rejected. These are starting values, not performance guarantees.
+- Recovery processes one WorkflowRun per transaction. It selects runs with
+  `FOR UPDATE SKIP LOCKED`, so a busy run is skipped and retried on the next poll and one hot
+  run cannot starve the others. Completion and failure services still wait for the run lock.
+  After the run lock it applies the multi-row locking rule of section 3.
+- Each recovery operation revalidates state after taking its locks. Repeated polling must not
+  produce duplicate transitions or duplicate events.
+- All persisted scheduling and recovery decisions use PostgreSQL `clock_timestamp()`.
+- The recovery process is a dedicated process, not part of the API lifespan. It does no Redis
+  or handler work inside a database transaction. The task-handler worker loop is not part of
+  Day 11B.
+
 ### Scheduler loop ownership
 
 Day 11B owns the persistent scheduler/recovery loop.
@@ -465,6 +516,8 @@ Two recovery processes racing must not create conflicting outcomes.
 Do not assume a worker process has stopped merely because its heartbeat is delayed. The lease policy (section 9.0) defines when ownership expires.
 
 **[Added]** Worker offline detection only marks workers. It never fails tasks or changes ownership.
+
+**[Amended]** An abandoned attempt has no exception to classify. Recovery closes it as failed with `error_type` `LeaseExpired`, `retryable` true and `reason` `lease_expired`. Recovery does not increment `attempt_count`, because the claim already counted the attempt. It applies the section 5.1 rule: below `max_attempts` the task goes to RETRY_WAIT with the shared backoff, otherwise to FAILED (with `retryable` still true). A transition into FAILED runs the shared run-finalization check and upstream cancellation of section 3 in the same transaction.
 
 ## 12. Transaction boundaries
 
