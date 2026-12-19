@@ -25,8 +25,15 @@ from packages.nexus_core.workflows.errors import (
     FailureInfo,
     ResultNotSerializableError,
 )
+from packages.nexus_core.workflows.lifecycle import (
+    cancel_descendants,
+    finalize_run_if_complete,
+    release_dependents,
+)
+from packages.nexus_core.workflows.retry import RetryPolicy
 
 logger = logging.getLogger(__name__)
+_DEFAULT_RETRY_POLICY = RetryPolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +257,7 @@ async def complete_task(
         )
         if ownership is None:
             return False
-        run, _task, attempt = ownership
+        run, task, attempt = ownership
 
         changed = await session.scalar(
             update(Task)
@@ -308,7 +315,8 @@ async def complete_task(
                 },
             )
         )
-        await session.flush()
+        await release_dependents(session, run.id, task.id)
+        await finalize_run_if_complete(session, run.id)
     logger.info(
         "Task attempt completed",
         extra={
@@ -327,6 +335,7 @@ async def record_task_failure(
     attempt_id: uuid.UUID,
     lease_token: uuid.UUID,
     failure: FailureInfo,
+    retry_policy: RetryPolicy = _DEFAULT_RETRY_POLICY,
 ) -> TaskFailureStatus | None:
     error_message = failure.error_message.replace("\x00", "\\x00")[
         :MAX_ERROR_MESSAGE_LENGTH
@@ -365,7 +374,15 @@ async def record_task_failure(
             "finished_at": None if retry else func.clock_timestamp(),
         }
         if retry:
-            task_values["available_at"] = func.clock_timestamp()
+            task_values["available_at"] = func.clock_timestamp() + func.make_interval(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                retry_policy.delay_seconds(attempt.attempt_number),
+            )
 
         task_update = await session.execute(
             update(Task)
@@ -377,10 +394,14 @@ async def record_task_failure(
                 _attempt_is_current(task_id, attempt_id, lease_token),
             )
             .values(**task_values)
-            .returning(Task.id)
+            .returning(Task.id, Task.available_at)
         )
-        if task_update.scalar_one_or_none() is None:
+        updated_task = task_update.one_or_none()
+        if updated_task is None:
             return None
+        _, persisted_available_at = updated_task
+        if retry and persisted_available_at is None:
+            raise RuntimeError("Retry task update returned no available_at.")
 
         attempt_update = await session.execute(
             update(TaskAttempt)
@@ -402,6 +423,7 @@ async def record_task_failure(
 
         event_data: dict[str, Any] = {
             "task_id": str(task_id),
+            "workflow_run_id": str(run.id),
             "attempt_id": str(attempt_id),
             "attempt_number": attempt.attempt_number,
             "worker_id": str(attempt.worker_id),
@@ -410,6 +432,8 @@ async def record_task_failure(
             "retryable": failure.retryable,
             "next_status": next_status,
         }
+        if retry:
+            event_data["available_at"] = persisted_available_at.isoformat()
         session.add(
             ExecutionEvent(
                 workflow_run_id=run.id,
@@ -419,7 +443,11 @@ async def record_task_failure(
                 event_data=event_data,
             )
         )
-        await session.flush()
+        if retry:
+            task.available_at = persisted_available_at
+        else:
+            await cancel_descendants(session, run.id, task.id)
+            await finalize_run_if_complete(session, run.id)
     logger.info(
         "Task attempt failure recorded",
         extra={

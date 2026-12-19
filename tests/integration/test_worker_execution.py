@@ -816,11 +816,30 @@ async def test_record_task_failure_applies_retry_policy_atomically(
     expected_event: str,
 ) -> None:
     factory = _session_factory(db_session)
-    _, _, _, task, worker = await _seed_task(
+    _, _, run, task, worker = await _seed_task(
         db_session,
         attempt_count=attempt_count,
         max_attempts=3,
     )
+    dependent_task: Task | None = None
+    if retryable and attempt_count == 0:
+        dependent_task = Task(
+            workflow_run_id=run.id,
+            task_key=f"dependent-{uuid.uuid4()}",
+            task_type="integration_test",
+            input_data={},
+            status="pending",
+        )
+        db_session.add(dependent_task)
+        await db_session.flush()
+        db_session.add(
+            TaskDependency(
+                task_id=dependent_task.id,
+                depends_on_task_id=task.id,
+            )
+        )
+        await db_session.flush()
+
     claim = await claim_task(
         factory,
         task_id=task.id,
@@ -836,8 +855,8 @@ async def test_record_task_failure_applies_retry_policy_atomically(
     failure = classify_exception(failure_exception)
     assert failure.retryable is retryable
 
-    available_before = await db_session.scalar(select(func.clock_timestamp()))
-    assert available_before is not None
+    timestamp_before = await db_session.scalar(text("SELECT clock_timestamp()"))
+    assert timestamp_before is not None
     status = await record_task_failure(
         factory,
         task_id=task.id,
@@ -845,13 +864,22 @@ async def test_record_task_failure_applies_retry_policy_atomically(
         lease_token=claim.lease_token,
         failure=failure,
     )
+    timestamp_after = await db_session.scalar(text("SELECT clock_timestamp()"))
+    assert timestamp_after is not None
     assert status == expected_status
 
     await db_session.refresh(task)
-    available_after = await db_session.scalar(select(func.clock_timestamp()))
-    assert available_after is not None
     if expected_status == TaskFailureStatus.RETRY_WAIT:
-        assert available_before <= task.available_at <= available_after
+        assert (task.available_at - timestamp_before).total_seconds() == pytest.approx(
+            5.0,
+            abs=1.0,
+        )
+        assert task.available_at > timestamp_after
+        await db_session.refresh(run)
+        assert run.status == "running"
+        assert dependent_task is not None
+        await db_session.refresh(dependent_task)
+        assert dependent_task.status == "pending"
     attempt = await db_session.get(TaskAttempt, claim.attempt_id)
     assert attempt is not None
     assert task.status == expected_status
@@ -881,6 +909,7 @@ async def test_record_task_failure_applies_retry_policy_atomically(
     } <= failure_event.event_data.keys()
     expected_event_keys = {
         "task_id",
+        "workflow_run_id",
         "attempt_id",
         "attempt_number",
         "worker_id",
@@ -889,8 +918,11 @@ async def test_record_task_failure_applies_retry_policy_atomically(
         "retryable",
         "next_status",
     }
+    if expected_status == TaskFailureStatus.RETRY_WAIT:
+        expected_event_keys.add("available_at")
     assert set(failure_event.event_data) == expected_event_keys
     assert failure_event.event_data["task_id"] == str(task.id)
+    assert failure_event.event_data["workflow_run_id"] == str(run.id)
     assert failure_event.event_data["attempt_id"] == str(attempt.id)
     assert failure_event.event_data["attempt_number"] == attempt.attempt_number
     assert failure_event.event_data["worker_id"] == str(worker.id)
@@ -898,6 +930,8 @@ async def test_record_task_failure_applies_retry_policy_atomically(
     assert failure_event.event_data["retryable"] is failure.retryable
     assert failure_event.event_data["error"] == task.error
     assert failure_event.event_data["next_status"] == expected_status.value
+    if expected_status == TaskFailureStatus.RETRY_WAIT:
+        assert failure_event.event_data["available_at"] == task.available_at.isoformat()
     assert (
         await db_session.scalar(
             select(func.count())
@@ -908,6 +942,360 @@ async def test_record_task_failure_applies_retry_policy_atomically(
             )
         )
         == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_second_retry_attempt_uses_ten_second_backoff(
+    db_session: AsyncSession,
+) -> None:
+    factory = _session_factory(db_session)
+    _, _, run, task, worker = await _seed_task(
+        db_session,
+        attempt_count=1,
+        max_attempts=3,
+    )
+    dependent_task = Task(
+        workflow_run_id=run.id,
+        task_key=f"retry-dependent-{uuid.uuid4()}",
+        task_type="integration_test",
+        input_data={},
+        status="pending",
+    )
+    db_session.add(dependent_task)
+    await db_session.flush()
+    db_session.add(
+        TaskDependency(
+            task_id=dependent_task.id,
+            depends_on_task_id=task.id,
+        )
+    )
+    await db_session.flush()
+
+    claim = await claim_task(
+        factory,
+        task_id=task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(claim, TaskClaimed)
+    assert claim.attempt_number == 2
+    timestamp_before = await db_session.scalar(text("SELECT clock_timestamp()"))
+    assert timestamp_before is not None
+
+    status = await record_task_failure(
+        factory,
+        task_id=task.id,
+        attempt_id=claim.attempt_id,
+        lease_token=claim.lease_token,
+        failure=classify_exception(RuntimeError("retry attempt two")),
+    )
+
+    timestamp_after = await db_session.scalar(text("SELECT clock_timestamp()"))
+    assert timestamp_after is not None
+    await db_session.refresh(task)
+    await db_session.refresh(run)
+    await db_session.refresh(dependent_task)
+    attempt = await db_session.get(TaskAttempt, claim.attempt_id)
+    assert attempt is not None
+    assert status == TaskFailureStatus.RETRY_WAIT
+    assert task.status == "retry_wait"
+    assert attempt.status == "failed"
+    assert (task.available_at - timestamp_before).total_seconds() == pytest.approx(
+        10.0,
+        abs=1.0,
+    )
+    assert task.available_at > timestamp_after
+    assert run.status == "running"
+    assert dependent_task.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_cancels_descendants_and_finalizes_run(
+    db_session: AsyncSession,
+) -> None:
+    factory = _session_factory(db_session)
+    _, _, run, task, worker = await _seed_task(db_session)
+    dependent_task = Task(
+        workflow_run_id=run.id,
+        task_key=f"failure-dependent-{uuid.uuid4()}",
+        task_type="integration_test",
+        input_data={},
+        status="pending",
+    )
+    db_session.add(dependent_task)
+    await db_session.flush()
+    db_session.add(
+        TaskDependency(
+            task_id=dependent_task.id,
+            depends_on_task_id=task.id,
+        )
+    )
+    await db_session.flush()
+
+    claim = await claim_task(
+        factory,
+        task_id=task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(claim, TaskClaimed)
+    status = await record_task_failure(
+        factory,
+        task_id=task.id,
+        attempt_id=claim.attempt_id,
+        lease_token=claim.lease_token,
+        failure=classify_exception(NonRetryableError("terminal failure")),
+    )
+
+    assert status == TaskFailureStatus.FAILED
+    await db_session.refresh(task)
+    await db_session.refresh(dependent_task)
+    await db_session.refresh(run)
+    assert task.status == "failed"
+    assert dependent_task.status == "cancelled"
+    assert dependent_task.finished_at is not None
+    assert dependent_task.worker_id is None
+    assert dependent_task.lease_expires_at is None
+    assert run.status == "failed"
+    failed_event = await db_session.scalar(
+        select(ExecutionEvent).where(
+            ExecutionEvent.task_id == task.id,
+            ExecutionEvent.event_type == "task.failed",
+        )
+    )
+    cancelled_event = await db_session.scalar(
+        select(ExecutionEvent).where(
+            ExecutionEvent.task_id == dependent_task.id,
+            ExecutionEvent.event_type == "task.cancelled",
+        )
+    )
+    assert failed_event is not None
+    assert set(failed_event.event_data) == {
+        "task_id",
+        "workflow_run_id",
+        "attempt_id",
+        "attempt_number",
+        "worker_id",
+        "error_type",
+        "error",
+        "retryable",
+        "next_status",
+    }
+    assert cancelled_event is not None
+    assert cancelled_event.event_data == {
+        "task_id": str(dependent_task.id),
+        "workflow_run_id": str(run.id),
+        "reason": "upstream_failed",
+        "upstream_task_id": str(task.id),
+    }
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(OutboxEvent)
+            .where(OutboxEvent.aggregate_id == dependent_task.id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_task_releases_dependency_and_finalizes_after_last_task(
+    db_session: AsyncSession,
+) -> None:
+    factory = _session_factory(db_session)
+    _, _, run, task, worker = await _seed_task(db_session)
+    dependent_task = Task(
+        workflow_run_id=run.id,
+        task_key=f"completion-dependent-{uuid.uuid4()}",
+        task_type="integration_test",
+        input_data={"child": True},
+        status="pending",
+    )
+    db_session.add(dependent_task)
+    await db_session.flush()
+    db_session.add(
+        TaskDependency(
+            task_id=dependent_task.id,
+            depends_on_task_id=task.id,
+        )
+    )
+    await db_session.flush()
+
+    claim = await claim_task(
+        factory,
+        task_id=task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(claim, TaskClaimed)
+    assert await complete_task(
+        factory,
+        task_id=task.id,
+        attempt_id=claim.attempt_id,
+        lease_token=claim.lease_token,
+        result={"complete": True},
+    )
+    await db_session.refresh(dependent_task)
+    await db_session.refresh(run)
+    assert dependent_task.status == "ready"
+    assert run.status == "running"
+    ready_event = await db_session.scalar(
+        select(ExecutionEvent).where(
+            ExecutionEvent.task_id == dependent_task.id,
+            ExecutionEvent.event_type == "task.ready",
+        )
+    )
+    ready_outbox = await db_session.scalar(
+        select(OutboxEvent).where(
+            OutboxEvent.aggregate_id == dependent_task.id,
+            OutboxEvent.event_type == "task.ready",
+        )
+    )
+    expected_ready_payload = {
+        "task_id": str(dependent_task.id),
+        "workflow_run_id": str(run.id),
+        "task_key": dependent_task.task_key,
+        "task_type": dependent_task.task_type,
+        "input_data": dependent_task.input_data,
+    }
+    assert ready_event is not None
+    assert ready_event.event_data == expected_ready_payload
+    assert ready_outbox is not None
+    assert ready_outbox.payload == expected_ready_payload
+
+    queued = await claim_ready_tasks(db_session)
+    assert [queued_task.id for queued_task in queued] == [dependent_task.id]
+    child_claim = await claim_task(
+        factory,
+        task_id=dependent_task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(child_claim, TaskClaimed)
+    assert await complete_task(
+        factory,
+        task_id=dependent_task.id,
+        attempt_id=child_claim.attempt_id,
+        lease_token=child_claim.lease_token,
+        result={"child_complete": True},
+    )
+    await db_session.refresh(run)
+    assert run.status == "succeeded"
+    assert run.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_complete_task_rolls_back_lifecycle_failure_atomically(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _session_factory(db_session)
+    _, _, _, task, worker = await _seed_task(db_session)
+    claim = await claim_task(
+        factory,
+        task_id=task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(claim, TaskClaimed)
+
+    def fail_release(*_args: object, **_kwargs: object) -> list[uuid.UUID]:
+        raise RuntimeError("injected dependency release failure")
+
+    monkeypatch.setattr(workflow_execution, "release_dependents", fail_release)
+    with pytest.raises(RuntimeError, match="injected dependency release failure"):
+        await complete_task(
+            factory,
+            task_id=task.id,
+            attempt_id=claim.attempt_id,
+            lease_token=claim.lease_token,
+            result={"must_rollback": True},
+        )
+
+    await db_session.refresh(task)
+    attempt = await db_session.get(TaskAttempt, claim.attempt_id)
+    assert attempt is not None
+    assert task.status == "running"
+    assert task.output_data is None
+    assert attempt.status == "running"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ExecutionEvent)
+            .where(
+                ExecutionEvent.task_id == task.id,
+                ExecutionEvent.event_type == "task.succeeded",
+            )
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_record_failure_rolls_back_lifecycle_failure_atomically(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _session_factory(db_session)
+    _, _, run, task, worker = await _seed_task(db_session)
+    dependent_task = Task(
+        workflow_run_id=run.id,
+        task_key=f"atomicity-dependent-{uuid.uuid4()}",
+        task_type="integration_test",
+        input_data={},
+        status="pending",
+    )
+    db_session.add(dependent_task)
+    await db_session.flush()
+    db_session.add(
+        TaskDependency(
+            task_id=dependent_task.id,
+            depends_on_task_id=task.id,
+        )
+    )
+    await db_session.flush()
+
+    claim = await claim_task(
+        factory,
+        task_id=task.id,
+        worker_id=worker.id,
+        lease_duration=timedelta(seconds=30),
+    )
+    assert isinstance(claim, TaskClaimed)
+
+    def fail_cancellation(*_args: object, **_kwargs: object) -> list[uuid.UUID]:
+        raise RuntimeError("injected descendant cancellation failure")
+
+    monkeypatch.setattr(workflow_execution, "cancel_descendants", fail_cancellation)
+    with pytest.raises(RuntimeError, match="injected descendant cancellation failure"):
+        await record_task_failure(
+            factory,
+            task_id=task.id,
+            attempt_id=claim.attempt_id,
+            lease_token=claim.lease_token,
+            failure=classify_exception(NonRetryableError("must rollback")),
+        )
+
+    await db_session.refresh(task)
+    await db_session.refresh(dependent_task)
+    await db_session.refresh(run)
+    attempt = await db_session.get(TaskAttempt, claim.attempt_id)
+    assert attempt is not None
+    assert task.status == "running"
+    assert dependent_task.status == "pending"
+    assert run.status == "running"
+    assert attempt.status == "running"
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ExecutionEvent)
+            .where(
+                ExecutionEvent.task_id.in_([task.id, dependent_task.id]),
+                ExecutionEvent.event_type.in_(("task.failed", "task.cancelled")),
+            )
+        )
+        == 0
     )
 
 
@@ -1090,37 +1478,174 @@ async def _cleanup_committed_task(
     run_id: uuid.UUID,
     task_id: uuid.UUID,
     worker_id: uuid.UUID,
+    additional_task_ids: tuple[uuid.UUID, ...] = (),
 ) -> None:
+    task_ids = (task_id, *additional_task_ids)
     async with AsyncSessionFactory.begin() as session:
         await session.execute(
             delete(ExecutionEvent).where(
                 or_(
-                    ExecutionEvent.task_id == task_id,
+                    ExecutionEvent.task_id.in_(task_ids),
                     ExecutionEvent.worker_id == worker_id,
                     ExecutionEvent.event_data["worker_id"].as_string()
                     == str(worker_id),
                 )
             )
         )
-        await session.execute(delete(TaskAttempt).where(TaskAttempt.task_id == task_id))
+        await session.execute(
+            delete(TaskAttempt).where(TaskAttempt.task_id.in_(task_ids))
+        )
         await session.execute(
             delete(TaskDependency).where(
                 or_(
-                    TaskDependency.task_id == task_id,
-                    TaskDependency.depends_on_task_id == task_id,
+                    TaskDependency.task_id.in_(task_ids),
+                    TaskDependency.depends_on_task_id.in_(task_ids),
                 )
             )
         )
         await session.execute(
-            delete(OutboxEvent).where(OutboxEvent.aggregate_id == task_id)
+            delete(OutboxEvent).where(OutboxEvent.aggregate_id.in_(task_ids))
         )
-        await session.execute(delete(Task).where(Task.id == task_id))
+        await session.execute(delete(Task).where(Task.id.in_(task_ids)))
         await session.execute(delete(WorkflowRun).where(WorkflowRun.id == run_id))
         await session.execute(
             delete(WorkflowVersion).where(WorkflowVersion.id == version_id)
         )
         await session.execute(delete(Workflow).where(Workflow.id == workflow_id))
         await session.execute(delete(Worker).where(Worker.id == worker_id))
+
+
+@pytest.mark.asyncio
+async def test_completion_waits_for_run_lock_before_task_lock(
+    db_session: AsyncSession,
+) -> None:
+    assert db_session.bind is not None
+    workflow_id: uuid.UUID | None = None
+    version_id: uuid.UUID | None = None
+    run_id: uuid.UUID | None = None
+    task_id: uuid.UUID | None = None
+    child_task_id: uuid.UUID | None = None
+    worker_id: uuid.UUID | None = None
+    try:
+        async with AsyncSessionFactory.begin() as setup_session:
+            workflow, version, run, task, worker = await _seed_task(setup_session)
+            workflow_id, version_id, run_id = workflow.id, version.id, run.id
+            task_id, worker_id = task.id, worker.id
+        assert run_id is not None and task_id is not None and worker_id is not None
+
+        claim = await claim_task(
+            AsyncSessionFactory,
+            task_id=task_id,
+            worker_id=worker_id,
+            lease_duration=timedelta(seconds=30),
+        )
+        assert isinstance(claim, TaskClaimed)
+        async with AsyncSessionFactory.begin() as setup_session:
+            child = Task(
+                workflow_run_id=run_id,
+                task_key=f"lock-order-child-{uuid.uuid4()}",
+                task_type="integration_test",
+                input_data={},
+                status="pending",
+            )
+            setup_session.add(child)
+            await setup_session.flush()
+            setup_session.add(
+                TaskDependency(
+                    task_id=child.id,
+                    depends_on_task_id=task_id,
+                )
+            )
+            await setup_session.flush()
+            child_task_id = child.id
+
+        suffix = uuid.uuid4().hex[:8]
+        blocker_app = f"d11b-order-holder-{suffix}"
+        completer_app = f"d11b-order-complete-{suffix}"
+        holder_locked = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def hold_run_lock() -> None:
+            async with engine.connect() as connection:
+                transaction = await connection.begin()
+                try:
+                    await _set_application_name(connection, blocker_app)
+                    await connection.execute(
+                        select(WorkflowRun.id)
+                        .where(WorkflowRun.id == run_id)
+                        .with_for_update()
+                    )
+                    holder_locked.set()
+                    await asyncio.wait_for(release_holder.wait(), timeout=12)
+                    await transaction.commit()
+                finally:
+                    if transaction.is_active:
+                        await transaction.rollback()
+
+        async def complete_while_blocked() -> bool:
+            async with engine.connect() as connection:
+                await _set_application_name(connection, completer_app)
+                factory = async_sessionmaker(
+                    bind=connection,
+                    expire_on_commit=False,
+                    join_transaction_mode="create_savepoint",
+                )
+                result = await complete_task(
+                    factory,
+                    task_id=task_id,
+                    attempt_id=claim.attempt_id,
+                    lease_token=claim.lease_token,
+                    result={"lock_order": "verified"},
+                )
+                await connection.commit()
+                return result
+
+        holder_task = asyncio.create_task(hold_run_lock())
+        completion_task: asyncio.Task[bool] | None = None
+        try:
+            await asyncio.wait_for(holder_locked.wait(), timeout=5)
+            completion_task = asyncio.create_task(complete_while_blocked())
+            async with engine.connect() as observer:
+                blocked = await _wait_until_blocked(
+                    observer,
+                    waiting_apps=(completer_app,),
+                    blocking_app=blocker_app,
+                )
+                waiter_pid, blocker_pid = blocked[completer_app]
+                assert waiter_pid != blocker_pid
+
+                async with engine.connect() as probe:
+                    unlocked_task = await probe.scalar(
+                        select(Task)
+                        .where(Task.id == child_task_id)
+                        .with_for_update(nowait=True)
+                    )
+                    assert unlocked_task is not None
+                    await probe.commit()
+        finally:
+            release_holder.set()
+            await asyncio.wait_for(holder_task, timeout=8)
+            if completion_task is not None:
+                await asyncio.gather(completion_task, return_exceptions=True)
+
+        assert completion_task is not None
+        assert await asyncio.wait_for(completion_task, timeout=8)
+        async with AsyncSessionFactory() as verify:
+            persisted_task = await verify.get(Task, task_id)
+            assert persisted_task is not None
+            assert persisted_task.status == "succeeded"
+    finally:
+        if workflow_id and version_id and run_id and task_id and worker_id:
+            await _cleanup_committed_task(
+                workflow_id=workflow_id,
+                version_id=version_id,
+                run_id=run_id,
+                task_id=task_id,
+                worker_id=worker_id,
+                additional_task_ids=(
+                    (child_task_id,) if child_task_id is not None else ()
+                ),
+            )
 
 
 @pytest.mark.asyncio

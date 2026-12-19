@@ -15,6 +15,7 @@ from packages.nexus_core.workflows.execution import (
     record_task_failure,
     renew_task_lease,
 )
+from packages.nexus_core.workflows.retry import RetryPolicy
 from packages.nexus_core.workflows.schemas import TaskDefinition, WorkflowDefinition
 from packages.nexus_core.workflows.validation import (
     WorkflowValidationError,
@@ -27,6 +28,7 @@ __all__ = [
     "FailureInfo",
     "NonRetryableError",
     "ResultNotSerializableError",
+    "RetryPolicy",
     "TaskClaimResult",
     "TaskClaimed",
     "TaskDefinition",
