@@ -3,6 +3,7 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine.url import make_url
 
 
 class Settings(BaseSettings):
@@ -29,6 +30,10 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://nexus:nexus@localhost:5432/nexus",
         validation_alias="DATABASE_URL",
     )
+    test_database_url: str | None = Field(
+        default=None,
+        validation_alias="TEST_DATABASE_URL",
+    )
     redis_url: str = Field(
         default="redis://localhost:6379/0",
         validation_alias="REDIS_URL",
@@ -54,6 +59,21 @@ class Settings(BaseSettings):
                 "retry_base_delay_seconds."
             )
         return self
+
+    @property
+    def resolved_test_database_url(self) -> str:
+        """Return the test database URL, defaulting to the configured host."""
+        if self.test_database_url is not None:
+            return self.test_database_url
+
+        database_url = make_url(self.database_url)
+        if database_url.database is None:
+            raise ValueError(
+                "DATABASE_URL must include a database name to derive TEST_DATABASE_URL."
+            )
+        return database_url.set(database="nexus_test").render_as_string(
+            hide_password=False
+        )
 
 
 @lru_cache(maxsize=1)

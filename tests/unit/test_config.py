@@ -35,6 +35,31 @@ def test_get_settings_returns_cached_instance() -> None:
     get_settings.cache_clear()
 
 
+def test_test_database_url_defaults_to_configured_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://tester:secret@db.example:5432/workspace",
+    )
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+
+    settings = Settings()
+
+    assert settings.resolved_test_database_url == (
+        "postgresql+asyncpg://tester:secret@db.example:5432/nexus_test"
+    )
+
+
+def test_test_database_url_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_url = "postgresql+asyncpg://tester:secret@db.example:5432/custom_test"
+    monkeypatch.setenv("TEST_DATABASE_URL", test_url)
+
+    assert Settings().resolved_test_database_url == test_url
+
+
 @pytest.mark.parametrize(
     ("environment_name", "value", "expected"),
     [

@@ -300,7 +300,9 @@ def test_get_stream_name(
 
 
 @pytest.mark.asyncio
-async def test_publish_outbox_event_to_redis() -> None:
+async def test_publish_outbox_event_to_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     event = OutboxEvent(
         aggregate_type="task",
         aggregate_id=uuid.uuid4(),
@@ -308,7 +310,12 @@ async def test_publish_outbox_event_to_redis() -> None:
         payload={"task_id": str(uuid.uuid4())},
         created_at=datetime.now(UTC),
     )
-    stream_name = get_stream_name(event.event_type)
+    stream_name = f"nexus:test:outbox:{uuid.uuid4()}"
+    monkeypatch.setattr(
+        outbox_publisher,
+        "get_stream_name",
+        lambda _event_type: stream_name,
+    )
     redis_entry_id = None
     try:
         redis_entry_id = await publish_outbox_event(redis_client, event)
@@ -329,6 +336,7 @@ async def test_publish_outbox_event_to_redis() -> None:
         try:
             if redis_entry_id is not None:
                 await redis_client.xdel(stream_name, redis_entry_id)
+            await redis_client.delete(stream_name)
         finally:
             await redis_client.aclose()
 
