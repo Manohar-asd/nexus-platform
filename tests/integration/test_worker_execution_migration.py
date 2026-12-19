@@ -8,14 +8,17 @@ from pathlib import Path
 import pytest
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from packages.nexus_core.config import get_settings
 from packages.nexus_core.database.models import ExecutionEvent, Worker
 
-_DAY_11A_REVISION = "ab21db0a9e64"
+_PRE_QUEUED_AT_REVISION = "ab21db0a9e64"
+_HEAD_REVISION = "c6c2b9e8d491"
 _PARENT_REVISION = "7e56dcdcdfd0"
+_QUEUED_AT_CONSTRAINT = "ck_tasks_queued_at_required_when_queued"
+_QUEUED_AT_INDEX = "ix_tasks_queued_at_queued"
 _EXPECTED_TABLES = {
     "execution_events",
     "task_attempts",
@@ -70,6 +73,30 @@ async def _schema_state(engine: AsyncEngine) -> tuple[set[str], set[str], bool]:
                         "execution_events"
                     )
                     if column["name"] == "workflow_run_id"
+                ),
+            )
+        )
+
+
+async def _queued_at_schema_state(
+    engine: AsyncEngine,
+) -> tuple[bool, bool, bool]:
+    async with engine.connect() as connection:
+        return await connection.run_sync(
+            lambda sync_connection: (
+                any(
+                    column["name"] == "queued_at"
+                    for column in inspect(sync_connection).get_columns("tasks")
+                ),
+                any(
+                    constraint["name"] == _QUEUED_AT_CONSTRAINT
+                    for constraint in inspect(sync_connection).get_check_constraints(
+                        "tasks"
+                    )
+                ),
+                any(
+                    index["name"] == _QUEUED_AT_INDEX
+                    for index in inspect(sync_connection).get_indexes("tasks")
                 ),
             )
         )
@@ -194,6 +221,66 @@ async def test_worker_execution_migration_round_trip_uses_isolated_database() ->
         print("Alembic current preflight: no revision reported.")
 
         _run_alembic(
+            arguments=("upgrade", _PRE_QUEUED_AT_REVISION),
+            repository_root=repository_root,
+            environment=alembic_environment,
+            temporary_url=temporary_url,
+        )
+        async with temporary_engine.connect() as connection:
+            revisions = tuple(
+                await connection.scalars(
+                    text(
+                        "SELECT version_num FROM public.alembic_version "
+                        "ORDER BY version_num"
+                    )
+                )
+            )
+        assert revisions == (_PRE_QUEUED_AT_REVISION,)
+
+        workflow_id = uuid.uuid4()
+        version_id = uuid.uuid4()
+        run_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        async with temporary_engine.begin() as connection:
+            await connection.execute(
+                text("INSERT INTO workflows (id, name) VALUES (:id, :name)"),
+                {"id": workflow_id, "name": "queued-at-migration"},
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO workflow_versions "
+                    "(id, workflow_id, version_number, definition) "
+                    "VALUES (:id, :workflow_id, 1, CAST(:definition AS jsonb))"
+                ),
+                {
+                    "id": version_id,
+                    "workflow_id": workflow_id,
+                    "definition": '{"tasks": []}',
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO workflow_runs "
+                    "(id, workflow_version_id, status, input_data) "
+                    "VALUES (:id, :version_id, 'pending', CAST(:input_data AS jsonb))"
+                ),
+                {
+                    "id": run_id,
+                    "version_id": version_id,
+                    "input_data": "{}",
+                },
+            )
+            await connection.execute(
+                text(
+                    "INSERT INTO tasks "
+                    "(id, workflow_run_id, task_key, task_type, status, input_data) "
+                    "VALUES (:id, :run_id, 'migration-queued-task', "
+                    "'integration_test', 'queued', CAST(:input_data AS jsonb))"
+                ),
+                {"id": task_id, "run_id": run_id, "input_data": "{}"},
+            )
+
+        _run_alembic(
             arguments=("upgrade", "head"),
             repository_root=repository_root,
             environment=alembic_environment,
@@ -206,6 +293,7 @@ async def test_worker_execution_migration_round_trip_uses_isolated_database() ->
         assert "result_data" in attempt_columns
         assert workflow_run_nullable
         upgraded_schema = (tables, attempt_columns, workflow_run_nullable)
+        assert await _queued_at_schema_state(temporary_engine) == (True, True, True)
         async with temporary_engine.connect() as connection:
             revisions = tuple(
                 await connection.scalars(
@@ -215,7 +303,72 @@ async def test_worker_execution_migration_round_trip_uses_isolated_database() ->
                     )
                 )
             )
-        assert revisions == (_DAY_11A_REVISION,)
+            backfill_is_valid = await connection.scalar(
+                text(
+                    "SELECT status = 'queued' AND queued_at IS NOT NULL "
+                    "AND queued_at <= clock_timestamp() FROM tasks WHERE id = :task_id"
+                ),
+                {"task_id": task_id},
+            )
+        assert revisions == (_HEAD_REVISION,)
+        assert backfill_is_valid
+
+        with pytest.raises(IntegrityError):
+            async with temporary_engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "INSERT INTO tasks "
+                        "(id, workflow_run_id, task_key, task_type, status, input_data) "
+                        "VALUES (:id, :run_id, 'missing-queued-at', "
+                        "'integration_test', 'queued', CAST(:input_data AS jsonb))"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "run_id": run_id,
+                        "input_data": "{}",
+                    },
+                )
+
+        _run_alembic(
+            arguments=("downgrade", "-1"),
+            repository_root=repository_root,
+            environment=alembic_environment,
+            temporary_url=temporary_url,
+        )
+        assert await _queued_at_schema_state(temporary_engine) == (False, False, False)
+        async with temporary_engine.connect() as connection:
+            revisions = tuple(
+                await connection.scalars(
+                    text(
+                        "SELECT version_num FROM public.alembic_version "
+                        "ORDER BY version_num"
+                    )
+                )
+            )
+            task_survives_downgrade = await connection.scalar(
+                text("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = :task_id)"),
+                {"task_id": task_id},
+            )
+        assert revisions == (_PRE_QUEUED_AT_REVISION,)
+        assert task_survives_downgrade
+
+        _run_alembic(
+            arguments=("upgrade", "head"),
+            repository_root=repository_root,
+            environment=alembic_environment,
+            temporary_url=temporary_url,
+        )
+        assert await _queued_at_schema_state(temporary_engine) == (True, True, True)
+        async with temporary_engine.connect() as connection:
+            revisions = tuple(
+                await connection.scalars(
+                    text(
+                        "SELECT version_num FROM public.alembic_version "
+                        "ORDER BY version_num"
+                    )
+                )
+            )
+        assert revisions == (_HEAD_REVISION,)
 
         worker_id = uuid.uuid4()
         event_id = uuid.uuid4()
@@ -243,6 +396,20 @@ async def test_worker_execution_migration_round_trip_uses_isolated_database() ->
                     },
                 )
             )
+
+        _run_alembic(
+            arguments=("downgrade", _PRE_QUEUED_AT_REVISION),
+            repository_root=repository_root,
+            environment=alembic_environment,
+            temporary_url=temporary_url,
+        )
+        assert await _queued_at_schema_state(temporary_engine) == (False, False, False)
+        async with temporary_engine.connect() as connection:
+            task_survives_downgrade = await connection.scalar(
+                text("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = :task_id)"),
+                {"task_id": task_id},
+            )
+        assert task_survives_downgrade
 
         _run_alembic(
             arguments=("downgrade", "-1"),
@@ -295,7 +462,7 @@ async def test_worker_execution_migration_round_trip_uses_isolated_database() ->
                     )
                 )
             )
-        assert revisions == (_DAY_11A_REVISION,)
+        assert revisions == (_HEAD_REVISION,)
         print("Alembic upgrade head, downgrade -1, upgrade head: passed.")
     finally:
         if temporary_engine is not None:

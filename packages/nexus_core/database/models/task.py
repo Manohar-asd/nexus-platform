@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -42,6 +43,15 @@ class Task(Base):
         CheckConstraint(
             "max_attempts > 0",
             name="max_attempts_positive",
+        ),
+        CheckConstraint(
+            "status <> 'queued' OR queued_at IS NOT NULL",
+            name="queued_at_required_when_queued",
+        ),
+        Index(
+            "ix_tasks_queued_at_queued",
+            "queued_at",
+            postgresql_where=text("status = 'queued'"),
         ),
     )
 
@@ -110,6 +120,11 @@ class Task(Base):
         server_default=func.now(),
         nullable=False,
         index=True,
+    )
+
+    queued_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     worker_id: Mapped[uuid.UUID | None] = mapped_column(

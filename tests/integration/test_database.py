@@ -135,6 +135,39 @@ async def test_task_rejects_invalid_status(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
+async def test_queued_task_requires_queued_at(db_session: AsyncSession) -> None:
+    workflow = Workflow(name=f"integration-{uuid.uuid4()}")
+    db_session.add(workflow)
+    await db_session.flush()
+
+    version = WorkflowVersion(
+        workflow_id=workflow.id,
+        version_number=1,
+        definition={"tasks": []},
+    )
+    db_session.add(version)
+    await db_session.flush()
+
+    workflow_run = WorkflowRun(
+        workflow_version_id=version.id,
+        input_data={},
+    )
+    db_session.add(workflow_run)
+    await db_session.flush()
+
+    queued_task = Task(
+        workflow_run_id=workflow_run.id,
+        task_key="queued-without-timestamp",
+        task_type="integration_test",
+        input_data={},
+        status="queued",
+    )
+    db_session.add(queued_task)
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+
+
+@pytest.mark.asyncio
 async def test_task_cannot_depend_on_itself(db_session: AsyncSession) -> None:
     workflow = Workflow(name=f"integration-{uuid.uuid4()}")
     db_session.add(workflow)

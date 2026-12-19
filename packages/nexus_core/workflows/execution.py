@@ -153,6 +153,7 @@ async def claim_task(
             .where(Task.id == task_id, Task.status == "queued")
             .values(
                 status="running",
+                queued_at=None,
                 attempt_count=attempt_number,
                 worker_id=worker_id,
                 lease_expires_at=_lease_expiration(lease_seconds),

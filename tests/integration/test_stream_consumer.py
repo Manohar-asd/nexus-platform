@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 from redis.asyncio import Redis, from_url
 from redis.exceptions import ConnectionError as RedisConnectionError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import DBAPIError
 
 from packages.nexus_core.config import get_settings
@@ -71,6 +71,8 @@ async def durable_task() -> AsyncIterator[tuple[uuid.UUID, uuid.UUID]]:
                 )
             )
             await session.flush()
+            queued_at = await session.scalar(select(func.clock_timestamp()))
+            assert queued_at is not None
             session.add(
                 Task(
                     id=task_id,
@@ -78,6 +80,7 @@ async def durable_task() -> AsyncIterator[tuple[uuid.UUID, uuid.UUID]]:
                     task_key="consumer-test",
                     task_type="test",
                     status="queued",
+                    queued_at=queued_at,
                     input_data={},
                 )
             )

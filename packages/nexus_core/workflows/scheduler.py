@@ -35,6 +35,7 @@ async def claim_ready_tasks(
     outbox_events = []
     for task in tasks:
         task.status = "queued"
+        task.queued_at = func.clock_timestamp()
         event_id = uuid.uuid4()
         outbox_events.append(
             OutboxEvent(

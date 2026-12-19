@@ -3,7 +3,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.nexus_core.database.engine import engine
@@ -50,10 +50,17 @@ async def test_claim_ready_tasks_queues_only_eligible_tasks(
     tasks_by_key["later"].available_at = datetime.now(UTC) + timedelta(hours=1)
     await db_session.flush()
 
+    t0 = await db_session.scalar(text("SELECT clock_timestamp()"))
     claimed_tasks = await claim_ready_tasks(db_session)
+    t1 = await db_session.scalar(text("SELECT clock_timestamp()"))
 
     assert [task.task_key for task in claimed_tasks] == ["first"]
     assert claimed_tasks[0].status == "queued"
+    await db_session.refresh(claimed_tasks[0])
+    assert t0 is not None
+    assert t1 is not None
+    assert claimed_tasks[0].queued_at is not None
+    assert t0 <= claimed_tasks[0].queued_at <= t1
     assert tasks_by_key["second"].status == "pending"
     assert tasks_by_key["later"].status == "ready"
 

@@ -99,6 +99,10 @@ async def _seed_task(
     }
     if available_at is not None:
         task_kwargs["available_at"] = available_at
+    if task_status == "queued":
+        queued_at = await session.scalar(select(func.clock_timestamp()))
+        assert queued_at is not None
+        task_kwargs["queued_at"] = queued_at
     task = Task(**task_kwargs)
     worker = Worker(
         name=f"worker-{uuid.uuid4()}",
@@ -265,6 +269,7 @@ async def test_claim_task_creates_one_attempt_and_is_idempotent(
     attempt = await db_session.get(TaskAttempt, claim.attempt_id)
     assert attempt is not None
     assert task.status == "running"
+    assert task.queued_at is None
     assert task.attempt_count == 1
     assert task.worker_id == worker.id
     assert task.lease_expires_at == claim.lease_expires_at
@@ -434,6 +439,9 @@ async def test_claims_future_dated_queued_task_in_invariant_violation_scenario(
     )
 
     assert isinstance(result, TaskClaimed)
+    await db_session.refresh(task)
+    assert task.status == "running"
+    assert task.queued_at is None
 
 
 @pytest.mark.asyncio
